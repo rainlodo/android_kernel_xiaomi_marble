@@ -62,29 +62,21 @@ int btfm_slim_slave_hw_init(struct btfmslim *btfmslim)
 	return ret;
 }
 
-static inline int is_fm_port(struct btfmslim *btfmslim)
-{
-	BTFMSLIM_INFO("dai id is %d", btfmslim->dai_id);
-	if (btfmslim->dai_id == BTFM_FM_SLIM_TX)
-		return 1;
-	else
-		return 0;
-}
-
-int btfm_slim_slave_enable_port(struct btfmslim *btfmslim, uint8_t port_num,
-	uint8_t rxport, uint8_t enable)
+int btfm_slim_slave_enable_port(struct btfmslim *btfmslim,
+			      const struct btfmslim_ch *ch, unsigned int rate,
+			      bool rxport, bool enable)
 {
 	int ret = 0;
+	bool fm_port = ch->id == BTFM_FM_SLIM_TX;
+	uint8_t port_num = ch->port;
 	uint8_t reg_val = 0, en;
 	uint8_t rxport_num = 0;
 	uint16_t reg;
 
 	BTFMSLIM_DBG("port(%d) enable(%d)", port_num, enable);
 	if (rxport) {
-		BTFMSLIM_DBG("sample rate is %d", btfmslim->sample_rate);
-		if (enable &&
-			btfmslim->sample_rate != 44100 &&
-			btfmslim->sample_rate != 88200) {
+		BTFMSLIM_DBG("sample rate is %u", rate);
+		if (enable && rate != 44100 && rate != 88200) {
 			BTFMSLIM_DBG("setting multichannel bit");
 			/* For SCO Rx, A2DP Rx other than 44.1 and 88.2Khz */
 			if (port_num < 24) {
@@ -117,7 +109,7 @@ int btfm_slim_slave_enable_port(struct btfmslim *btfmslim, uint8_t port_num,
 
 	/* txport */
 	/* Multiple Channel Setting */
-	if (is_fm_port(btfmslim)) {
+	if (fm_port) {
 		if (port_num == CHRKVER3_SB_PGD_PORT_TX1_FM)
 			reg_val = (0x1 << CHRKVER3_SB_PGD_PORT_TX1_FM);
 		else if (port_num == CHRKVER3_SB_PGD_PORT_TX2_FM)
@@ -178,7 +170,7 @@ enable_disable_rxport:
 	else
 		en = SLAVE_SB_PGD_PORT_DISABLE;
 
-	if (is_fm_port(btfmslim))
+	if (fm_port)
 		reg_val = en | SLAVE_SB_PGD_PORT_WM_L8;
 	else if (port_num == SLAVE_SB_PGD_PORT_TX_SCO)
 		reg_val = enable ? en | SLAVE_SB_PGD_PORT_WM_L1 : en;

@@ -1,0 +1,111 @@
+name: Build marble Bluetooth SLIMbus module
+
+on:
+  push:
+    branches: [marble-btfm-route-fix]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev
+
+      - name: Restore Android Clang
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: toolchain/clang
+          key: clang-r450784d-android13-release-v1
+
+      - name: Download Android Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          curl -fL --retry 3 -o "$RUNNER_TEMP/clang.tar.gz" \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz"
+          mkdir -p toolchain/clang
+          tar -xf "$RUNNER_TEMP/clang.tar.gz" -C toolchain/clang
+
+      - name: Prepare the running kernel's module ABI
+        run: |
+          echo "$PWD/toolchain/clang/bin" >> "$GITHUB_PATH"
+          export PATH="$PWD/toolchain/clang/bin:$PATH"
+          clang --version
+
+          # The release export CRCs match the retained 3147578b62 Image.
+          release=https://github.com/rainlodo/android_kernel_xiaomi_marble/releases/download/GlowR-fix-mglru-20261019
+          mkdir -p out
+          curl -fL --retry 3 "$release/vmlinux.symvers-docker" -o out/vmlinux.symvers
+          curl -fL --retry 3 "$release/kernel-config-docker.txt" -o out/release.config
+          sha256sum -c <<'EOF'
+          fabfbba3105253cdc8eb1cea18c142ca1abd1408272dc3ee0fe429d927db2819  out/vmlinux.symvers
+          335590560de5d051c43316760eadbc06cb09be78b9419c5026b2431a36adc9d3  out/release.config
+          EOF
+
+          kbuild=(make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1)
+          "${kbuild[@]}" marble_gki_defconfig
+          scripts/config --file out/.config --module MSM_BT_POWER --module SLIMBUS --module BTFM_SLIM
+          "${kbuild[@]}" olddefconfig
+
+          grep -Fx CONFIG_MSM_BT_POWER=m out/.config
+          grep -Fx CONFIG_SLIMBUS=m out/.config
+          grep -Fx CONFIG_BTFM_SLIM=m out/.config
+          normalize_config() {
+            grep '^CONFIG_' "$1" |
+              grep -Ev '^CONFIG_(LOCALVERSION|MSM_BT_POWER|SLIMBUS|BTFM_SLIM)=' |
+              LC_ALL=C sort
+          }
+          diff -u <(normalize_config out/release.config) <(normalize_config out/.config)
+          "${kbuild[@]}" -j"$(nproc)" modules_prepare
+
+      - name: Build and check bt_fm_slim.ko
+        run: |
+          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 -j"$(nproc)" modules
+          # Check the APIs imported from the two modules already on the phone.
+          cat > out/vendor-crcs.tsv <<'EOF'
+          7b37d9d5 __slim_driver_register drivers/slimbus/slimbus
+          a7257344 btpower_get_chipset_version drivers/bluetooth/btpower
+          4857e702 btpower_register_slimdev drivers/bluetooth/btpower
+          8c37b765 slim_driver_unregister drivers/slimbus/slimbus
+          019f5ad9 slim_get_logical_addr drivers/slimbus/slimbus
+          51d44428 slim_readb drivers/slimbus/slimbus
+          8dc127e0 slim_stream_allocate drivers/slimbus/slimbus
+          7f142c76 slim_stream_disable drivers/slimbus/slimbus
+          8118169d slim_stream_enable drivers/slimbus/slimbus
+          038973b5 slim_stream_free drivers/slimbus/slimbus
+          b1504d2d slim_stream_prepare drivers/slimbus/slimbus
+          0061a242 slim_stream_unprepare_disconnect_port drivers/slimbus/slimbus
+          4d01636f slim_writeb drivers/slimbus/slimbus
+          EOF
+          awk '
+            NR == FNR { want[$2] = "0x" $1; provider[$2] = $3; next }
+            $2 in want && $3 == provider[$2] && $1 == want[$2] { delete want[$2] }
+            END {
+              for (name in want) print name ": missing or different provider CRC" > "/dev/stderr"
+              exit (length(want) != 0)
+            }
+          ' out/vendor-crcs.tsv out/Module.symvers
+
+          mkdir -p artifact
+          llvm-strip --strip-debug -o artifact/bt_fm_slim.ko out/drivers/bluetooth/bt_fm_slim.ko
+          llvm-nm artifact/bt_fm_slim.ko | grep ' T __cfi_check$'
+          llvm-readelf -h -S -n -p .modinfo --hex-dump=__versions artifact/bt_fm_slim.ko > artifact/module-elf.txt
+          cp out/.config artifact/config
+          cp out/Module.symvers artifact/Module.symvers
+          git rev-parse HEAD > artifact/source-commit.txt
+          (cd artifact && sha256sum bt_fm_slim.ko > SHA256SUMS)
+
+      - name: Upload module and build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: bt_fm_slim-marble
+          path: artifact/
+          if-no-files-found: error

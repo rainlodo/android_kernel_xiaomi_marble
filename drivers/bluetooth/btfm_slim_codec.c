@@ -104,137 +104,61 @@ static int btfm_slim_dai_startup(struct snd_pcm_substream *substream,
 	return ret;
 }
 
-static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
-		struct snd_soc_dai *dai)
+static struct btfmslim_ch *btfm_slim_dai_channel(struct btfmslim *btfmslim,
+						int id, bool rxport)
 {
-	int i;
+	struct btfmslim_ch *ch = rxport ? btfmslim->rx_chs : btfmslim->tx_chs;
+
+	for (; ch && ch->port != BTFM_SLIM_PGD_PORT_LAST; ch++) {
+		if (ch->id == id)
+			return ch;
+	}
+
+	BTFMSLIM_ERR("no SLIMbus port for DAI %d", id);
+	return NULL;
+}
+
+static void btfm_slim_dai_shutdown(struct snd_pcm_substream *substream,
+				  struct snd_soc_dai *dai)
+{
 	struct btfmslim *btfmslim = snd_soc_component_get_drvdata(dai->component);
+	bool rxport = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	unsigned int nchan = dai->id == BTFM_FM_SLIM_TX ? 2 : 1;
 	struct btfmslim_ch *ch;
-	uint8_t rxport, nchan = 1;
 
-	BTFMSLIM_DBG("dai->name: %s, dai->id: %d, dai->rate: %d", dai->name,
-		dai->id, dai->rate);
-
-	switch (dai->id) {
-	case BTFM_FM_SLIM_TX:
-		nchan = 2;
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_BT_SCO_SLIM_TX:
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_BT_SCO_A2DP_SLIM_RX:
-	case BTFM_BT_SPLIT_A2DP_SLIM_RX:
-		ch = btfmslim->rx_chs;
-		rxport = 1;
-		break;
-	case BTFM_BT_SPLIT_A2DP_SLIM_TX:
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_SLIM_NUM_CODEC_DAIS:
-	default:
-		BTFMSLIM_ERR("dai->id is invalid:%d", dai->id);
-		return;
-	}
-	/* Search for dai->id matched port handler */
-	for (i = 0; (i < BTFM_SLIM_NUM_CODEC_DAIS) &&
-		(ch->id != BTFM_SLIM_NUM_CODEC_DAIS) &&
-		(ch->id != dai->id); ch++, i++)
-		;
-
-	if ((ch->port == BTFM_SLIM_PGD_PORT_LAST) ||
-		(ch->id == BTFM_SLIM_NUM_CODEC_DAIS)) {
-		BTFMSLIM_ERR("ch is invalid!!");
-		return;
-	}
-
-	btfm_slim_disable_ch(btfmslim, ch, rxport, nchan);
-	btfm_slim_hw_deinit(btfmslim);
+	ch = btfm_slim_dai_channel(btfmslim, dai->id, rxport);
+	if (ch)
+		btfm_slim_disable_ch(btfmslim, ch, rxport, nchan);
 }
 
 static int btfm_slim_dai_hw_params(struct snd_pcm_substream *substream,
-			    struct snd_pcm_hw_params *params,
-			    struct snd_soc_dai *dai)
+				 struct snd_pcm_hw_params *params,
+				 struct snd_soc_dai *dai)
 {
-	struct btfmslim *btfmslim;
+	struct btfmslim *btfmslim = snd_soc_component_get_drvdata(dai->component);
 
-	btfmslim = snd_soc_component_get_drvdata(dai->component);
-	btfmslim->bps = params_width(params);
-	btfmslim->direction = substream->stream;
-	btfmslim->dai_id = dai->id;
-	BTFMSLIM_DBG("dai->name = %s DAI-ID %x rate %d bps %d num_ch %d",
-		dai->name, dai->id, params_rate(params), params_width(params),
-		params_channels(params));
+	mutex_lock(&btfmslim->io_lock);
+	btfmslim->bps[dai->id] = params_width(params);
+	mutex_unlock(&btfmslim->io_lock);
+
 	return 0;
 }
 
 static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
-	struct snd_soc_dai *dai)
+				struct snd_soc_dai *dai)
 {
-	int i, ret = -EINVAL;
+	struct btfmslim *btfmslim = snd_soc_component_get_drvdata(dai->component);
+	bool rxport = substream->stream == SNDRV_PCM_STREAM_PLAYBACK;
+	unsigned int nchan = dai->id == BTFM_FM_SLIM_TX ? 2 : 1;
 	struct btfmslim_ch *ch;
-	uint8_t rxport, nchan = 1;
-	struct btfmslim *btfmslim;
+	int ret;
 
-	btfmslim = snd_soc_component_get_drvdata(dai->component);
-	btfmslim->direction = substream->stream;
-	bt_soc_enable_status = 0;
-	BTFMSLIM_INFO("dai->name: %s, dai->id: %d, dai->rate: %d direction: %d", dai->name,
-		dai->id, dai->rate, btfmslim->direction);
-
-	/* save sample rate */
-	btfmslim->sample_rate = dai->rate;
-
-	switch (dai->id) {
-	case BTFM_FM_SLIM_TX:
-		nchan = 2;
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_BT_SCO_SLIM_TX:
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_BT_SCO_A2DP_SLIM_RX:
-	case BTFM_BT_SPLIT_A2DP_SLIM_RX:
-		ch = btfmslim->rx_chs;
-		rxport = 1;
-		break;
-	case BTFM_BT_SPLIT_A2DP_SLIM_TX:
-		ch = btfmslim->tx_chs;
-		rxport = 0;
-		break;
-	case BTFM_SLIM_NUM_CODEC_DAIS:
-	default:
-		BTFMSLIM_ERR("dai->id is invalid:%d", dai->id);
-		return ret;
-	}
-
-	/* Search for dai->id matched port handler */
-	for (i = 0; (i < BTFM_SLIM_NUM_CODEC_DAIS) &&
-		(ch->id != BTFM_SLIM_NUM_CODEC_DAIS) &&
-		(ch->id != dai->id); ch++, i++)
-		;
-
-	if ((ch->port == BTFM_SLIM_PGD_PORT_LAST) ||
-		(ch->id == BTFM_SLIM_NUM_CODEC_DAIS)) {
-		BTFMSLIM_ERR("ch is invalid!!");
-		return ret;
-	}
+	ch = btfm_slim_dai_channel(btfmslim, dai->id, rxport);
+	if (!ch)
+		return -EINVAL;
 
 	ret = btfm_slim_enable_ch(btfmslim, ch, rxport, dai->rate, nchan);
-
-	/* save the enable channel status */
-	if (ret == 0)
-		bt_soc_enable_status = 1;
-
-	if (ret == -EISCONN) {
-		BTFMSLIM_ERR("channel opened without closing, returning success");
-		ret = 0;
-	}
+	bt_soc_enable_status = (ret == 0);
 	return ret;
 }
 

@@ -150,8 +150,9 @@ int btfm_slim_slave_hw_init(struct btfmslim *btfmslim);
  * 0: Success
  * else: Fail
  */
-int btfm_slim_slave_enable_port(struct btfmslim *btfmslim, uint8_t portNum,
-	uint8_t rxport, uint8_t enable);
+int btfm_slim_slave_enable_port(struct btfmslim *btfmslim,
+			      const struct btfmslim_ch *ch, unsigned int rate,
+			      bool rxport, bool enable);
 
 /* Specific defines for slave slimbus device */
 #define SLAVE_SLIM_REG_OFFSET		0x0800
