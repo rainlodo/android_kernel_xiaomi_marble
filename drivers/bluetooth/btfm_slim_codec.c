@@ -153,6 +153,7 @@ static int btfm_slim_dai_prepare(struct snd_pcm_substream *substream,
 	struct btfmslim_ch *ch;
 	int ret;
 
+	bt_soc_enable_status = 0;
 	ch = btfm_slim_dai_channel(btfmslim, dai->id, rxport);
 	if (!ch)
 		return -EINVAL;
