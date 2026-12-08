@@ -21,7 +21,7 @@ jobs:
 
       - name: Restore Android Clang
         id: clang-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: toolchain/clang
           key: clang-r450784d-android13-release-v1
@@ -33,6 +33,13 @@ jobs:
             "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android13-release/clang-r450784d.tar.gz"
           mkdir -p toolchain/clang
           tar -xf "$RUNNER_TEMP/clang.tar.gz" -C toolchain/clang
+
+      - name: Cache downloaded Android Clang
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: toolchain/clang
+          key: clang-r450784d-android13-release-v1
 
       - name: Prepare the running kernel's module ABI
         run: |
@@ -68,7 +75,10 @@ jobs:
 
       - name: Build and check bt_fm_slim.ko
         run: |
-          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 -j"$(nproc)" modules
+          # CONFIG_MODVERSIONS makes the generic modules target build vmlinux.
+          make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 -j"$(nproc)" \
+            drivers/slimbus/slimbus.ko drivers/bluetooth/btpower.ko \
+            drivers/bluetooth/bt_fm_slim.ko
           # Check the APIs imported from the two modules already on the phone.
           cat > out/vendor-crcs.tsv <<'EOF'
           7b37d9d5 __slim_driver_register drivers/slimbus/slimbus
