@@ -4127,6 +4127,9 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
 	if (suitable_to_scan(i, young))
 		update_bloom_filter(lruvec, max_seq, pvmw->pmd);
 
+	if (bitmap_empty(bitmap, MIN_LRU_BATCH))
+		return;
+
 	/*
 	 * Promote the young neighbours through the MGLRU path only.
 	 * Handing them to activate_page() would run traditional LRU
