@@ -2907,10 +2907,12 @@ static bool should_skip_mm(struct mm_struct *mm, struct lru_gen_mm_walk *walk)
 			       get_mm_counter(mm, MM_SHMEMPAGES);
 	}
 
-	if (size < MIN_LRU_BATCH)
+	if (size < MIN_LRU_BATCH || !atomic_read(&mm->mm_users))
 		return true;
 
-	return !mmget_not_zero(mm);
+	/* The list lock keeps mm alive until we take our own reference. */
+	mmgrab(mm);
+	return false;
 }
 
 static bool iterate_mm_list(struct lruvec *lruvec, struct lru_gen_mm_walk *walk,
@@ -2974,7 +2976,7 @@ done:
 		reset_bloom_filter(lruvec, walk->max_seq + 1);
 
 	if (*iter)
-		mmput_async(*iter);
+		mmdrop(*iter);
 
 	*iter = mm;
 
@@ -3650,7 +3652,10 @@ static void walk_mm(struct lruvec *lruvec, struct mm_struct *mm, struct lru_gen_
 
 		/* the caller might be holding the lock for write */
 		if (mmap_read_trylock(mm)) {
-			err = walk_page_range(mm, walk->next_addr, ULONG_MAX, &mm_walk_ops, walk);
+			/* exit_mmap() frees the VMAs under the write lock. */
+			if (atomic_read(&mm->mm_users))
+				err = walk_page_range(mm, walk->next_addr, ULONG_MAX,
+						      &mm_walk_ops, walk);
 
 			mmap_read_unlock(mm);
 		}
