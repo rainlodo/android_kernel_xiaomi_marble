@@ -3,8 +3,11 @@ name: Build & Release GlowR Kernel
 # 触发方式：
 #   1) 推送 tag（GlowR-*）    -> 构建 + 自动发布 Release
 #   2) 手动 workflow_dispatch -> 填了版本号就发布，留空则只构建不发布
+#   3) 推送 marble-mglru-memory-fixes -> 构建回收测试包
 on:
   push:
+    branches:
+      - marble-mglru-memory-fixes
     tags:
       - 'GlowR-*'
   workflow_dispatch:
@@ -85,7 +88,7 @@ jobs:
       - name: Install build dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y bc bison flex libssl-dev libncurses-dev zip cpio
+          sudo apt-get install -y bc bison flex libssl-dev libncurses-dev zip cpio dwarves
 
       # clang toolchain 是写死版本号的固定产物，没必要每次重新下 ~1GB。
       # 缓存 key 里带版本号：将来换 clang 版本时改 key 就自动失效重建。
@@ -169,6 +172,11 @@ jobs:
           file out/arch/arm64/boot/Image out/arch/arm64/boot/Image.gz
           echo "符号表行数: $(wc -l < out/vmlinux.symvers)"
 
+      - name: Record mm_struct layout
+        run: |
+          pahole -C mm_struct out/vmlinux > struct-layout.txt
+          grep -q '^[[:space:]]*struct mm_struct[[:space:]]*{' struct-layout.txt
+
       - name: 记录构建信息（kernelrelease / 编译时间 / 提交）
         run: |
           KREL="$(make ARCH=arm64 O=out LLVM=1 LLVM_IAS=1 -s kernelrelease 2>/dev/null || echo '(未知)')"
@@ -191,16 +199,28 @@ jobs:
           # 用未压缩 Image 打包（AnyKernel3 查找顺序里 Image 优先于 Image.gz），
           # 与原厂 boot 分区一致，避免 ABL 解压 gzip 内核导致加载地址非 2MB 对齐。
           cp ../out/arch/arm64/boot/Image .
-          # 配置 anykernel.sh：设备 marble / marblein（Redmi Note 12 Turbo / POCO F5）
-          sed -i "s|kernel.string=.*|kernel.string=GlowR Kernel for Redmi Note 12 Turbo (marble) / POCO F5 (marblein)|" anykernel.sh
-          sed -i "s|device.name1=.*|device.name1=marble|" anykernel.sh
-          sed -i "s|device.name2=.*|device.name2=marblein|" anykernel.sh
-          sed -i "s|device.name3=.*|device.name3=|" anykernel.sh
-          sed -i "s|device.name4=.*|device.name4=|" anykernel.sh
-          sed -i "s|device.name5=.*|device.name5=|" anykernel.sh
-          sed -i "s|BLOCK=.*|BLOCK=/dev/block/bootdevice/by-name/boot;|" anykernel.sh
-          sed -i "s|IS_SLOT_DEVICE=0|IS_SLOT_DEVICE=1|" anykernel.sh
-          # GKI 内核无 dtb 源，AK2 会自动沿用原 boot 分区设备树
+          cat > anykernel.sh <<'AK3'
+          properties() { '
+          kernel.string=GlowR Kernel for Redmi Note 12 Turbo (marble) / POCO F5 (marblein)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=marble
+          device.name2=marblein
+          '; }
+
+          BLOCK=/dev/block/bootdevice/by-name/boot
+          IS_SLOT_DEVICE=1
+          RAMDISK_COMPRESSION=auto
+          PATCH_VBMETA_FLAG=auto
+
+          . tools/ak3-core.sh
+          split_boot
+          flash_boot
+          AK3
+          bash -n anykernel.sh
           cd ..
           cd AnyKernel3 && zip -r9 ../GlowR-kernel-marble-docker-${{ needs.prepare.outputs.version }}.zip .
 
@@ -268,6 +288,7 @@ jobs:
             kmi_console.txt
             gki_report.txt
             build-info.txt
+            struct-layout.txt
             out/vmlinux.symvers
             out/.config
           retention-days: 30
