@@ -4174,7 +4174,7 @@ void lru_gen_look_around(struct page_vma_mapped_walk *pvmw)
  ******************************************************************************/
 
 static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_control *sc,
-		      int tier_idx)
+		      int tier_idx, int *writeback_blocked)
 {
 	bool success;
 	int gen = page_lru_gen(page);
@@ -4235,6 +4235,8 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	/* waiting for writeback */
 	if (PageLocked(page) || PageWriteback(page) ||
 	    (type == LRU_GEN_FILE && PageDirty(page))) {
+		if (writeback_blocked && (PageDirty(page) || PageWriteback(page)))
+			*writeback_blocked += delta;
 		gen = page_inc_gen(lruvec, page, true);
 		list_move(&page->lru, &lrugen->lists[gen][type][zone]);
 		return true;
@@ -4291,7 +4293,7 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 }
 
 static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
-		      int type, int tier, struct list_head *list)
+		      int type, int tier, struct list_head *list, bool *need_writeback)
 {
 	int i;
 	int gen;
@@ -4300,6 +4302,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 	int scanned = 0;
 	int isolated = 0;
 	int remaining = MAX_LRU_BATCH;
+	int writeback_blocked = 0;
+	int *blocked = need_writeback && type == LRU_GEN_FILE ? &writeback_blocked : NULL;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
 
@@ -4327,7 +4331,7 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 
 			scanned += delta;
 
-			if (sort_page(lruvec, page, sc, tier))
+			if (sort_page(lruvec, page, sc, tier, blocked))
 				sorted += delta;
 			else if (isolate_page(lruvec, page, sc)) {
 				list_add(&page->lru, list);
@@ -4349,6 +4353,9 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 		if (!remaining || isolated >= MIN_LRU_BATCH)
 			break;
 	}
+
+	if (writeback_blocked && writeback_blocked == scanned)
+		*need_writeback = true;
 
 	item = current_is_kswapd() ? PGSCAN_KSWAPD : PGSCAN_DIRECT;
 	if (!cgroup_reclaim(sc)) {
@@ -4416,7 +4423,7 @@ static int get_type_to_scan(struct lruvec *lruvec, int swappiness, int *tier_idx
 }
 
 static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-			 int *type_scanned, struct list_head *list)
+			 int *type_scanned, struct list_head *list, bool *need_writeback)
 {
 	int i;
 	int type;
@@ -4444,7 +4451,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 		if (tier < 0)
 			tier = get_tier_idx(lruvec, type);
 
-		scanned = scan_pages(lruvec, sc, type, tier, list);
+		scanned = scan_pages(lruvec, sc, type, tier, list, need_writeback);
 		if (scanned)
 			break;
 
@@ -4458,7 +4465,7 @@ static int isolate_pages(struct lruvec *lruvec, struct scan_control *sc, int swa
 }
 
 static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swappiness,
-		       bool *need_swapping)
+		       bool *need_swapping, bool *need_writeback)
 {
 	int type;
 	int scanned;
@@ -4473,7 +4480,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 
 	spin_lock_irq(&lruvec->lru_lock);
 
-	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list);
+	scanned = isolate_pages(lruvec, sc, swappiness, &type, &list, need_writeback);
 
 	scanned += try_to_inc_min_seq(lruvec, swappiness);
 
@@ -4620,6 +4627,8 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	struct blk_plug plug;
 	bool need_aging = false;
 	bool need_swapping = false;
+	bool need_writeback = false;
+	bool *writeback = writeback_throttling_sane(sc) ? NULL : &need_writeback;
 	unsigned long scanned = 0;
 	unsigned long reclaimed = sc->nr_reclaimed;
 	DEFINE_MAX_SEQ(lruvec);
@@ -4646,7 +4655,7 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 		if (!nr_to_scan)
 			goto done;
 
-		delta = evict_pages(lruvec, sc, swappiness, &need_swapping);
+		delta = evict_pages(lruvec, sc, swappiness, &need_swapping, writeback);
 		if (!delta)
 			goto done;
 
@@ -4667,6 +4676,16 @@ done:
 	clear_mm_walk();
 
 	blk_finish_plug(&plug);
+
+	if (!need_writeback)
+		return;
+
+	/* cgroup v1 relies on reclaim to push dirty file pages to writeback. */
+	wakeup_flusher_threads(WB_REASON_VMSCAN);
+	if (sc->nr_reclaimed == reclaimed && sc->may_writepage &&
+	    (sc->gfp_mask & (__GFP_IO | __GFP_FS)) == (__GFP_IO | __GFP_FS) &&
+	    current_may_throttle() && !fatal_signal_pending(current))
+		congestion_wait(BLK_RW_ASYNC, msecs_to_jiffies(20));
 }
 
 /******************************************************************************
@@ -5104,7 +5123,7 @@ static int run_eviction(struct lruvec *lruvec, unsigned long seq, struct scan_co
 		if (sc->nr_reclaimed >= nr_to_reclaim)
 			return 0;
 
-		if (!evict_pages(lruvec, sc, swappiness, NULL))
+		if (!evict_pages(lruvec, sc, swappiness, NULL, NULL))
 			return 0;
 
 		cond_resched();
