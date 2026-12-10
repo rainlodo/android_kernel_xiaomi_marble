@@ -574,43 +574,38 @@ static inline u32 calc_burst_penalty(u64 burst_time) {
 
 static void reweight_entity(struct cfs_rq *cfs_rq, struct sched_entity *se,
 			    unsigned long weight);
-static void reweight_task_by_prio(struct task_struct *p, int prio)
+static void reweight_bore_task(struct task_struct *p)
 {
 	struct sched_entity *se = &p->se;
-	struct cfs_rq *cfs_rq = cfs_rq_of(se);
-	struct load_weight *load = &se->load;
-	unsigned long weight = scale_load(sched_prio_to_weight[prio]);
+	int prio = p->static_prio - MAX_RT_PRIO;
+	unsigned long weight;
 
-	reweight_entity(cfs_rq, se, weight);
-	load->inv_weight = sched_prio_to_wmult[prio];
+	if (likely(READ_ONCE(sched_bore)))
+		prio = min(prio + se->burst_score, NICE_WIDTH - 1);
+	weight = scale_load(sched_prio_to_weight[prio]);
+	if (weight == se->load.weight)
+		return;
+
+	reweight_entity(cfs_rq_of(se), se, weight);
+	se->load.inv_weight = sched_prio_to_wmult[prio];
 }
 
-static inline u8 effective_prio(struct task_struct *p) {
-	u8 prio = p->static_prio - MAX_RT_PRIO;
-	if (likely(sched_bore))
-		prio += p->se.burst_score;
-	return min(39, (int)prio);
-}
-
-static void update_burst_score(struct sched_entity *se) {
+static void update_burst_score(struct sched_entity *se)
+{
 	struct task_struct *p;
-	u8 prev_prio, new_prio;
 	u8 burst_score = 0;
 
 	if (!entity_is_task(se))
 		return;
 
 	p = task_of(se);
-	prev_prio = effective_prio(p);
+	if (unlikely(task_has_idle_policy(p)))
+		return;
 
 	if (!((p->flags & PF_KTHREAD) && likely(sched_burst_exclude_kthreads)))
 		burst_score = se->burst_penalty >> 2;
-
 	se->burst_score = burst_score;
-
-	new_prio = effective_prio(p);
-	if (new_prio != prev_prio)
-		reweight_task_by_prio(p, new_prio);
+	reweight_bore_task(p);
 }
 
 static void update_burst_penalty(struct sched_entity *se) {
@@ -634,31 +629,6 @@ static void restart_burst(struct sched_entity *se) {
 	update_burst_score(se);
 }
 
-static void reset_task_weights_bore(void) {
-	struct task_struct *task;
-	struct rq *rq;
-	struct rq_flags rf;
-
-	write_lock_irq(&tasklist_lock);
-	for_each_process(task) {
-		rq = task_rq(task);
-		rq_lock_irqsave(rq, &rf);
-		reweight_task_by_prio(task, effective_prio(task));
-		rq_unlock_irqrestore(rq, &rf);
-	}
-	write_unlock_irq(&tasklist_lock);
-}
-
-int sched_bore_update_handler(struct ctl_table *table, int write,
-		void __user *buffer, size_t *lenp, loff_t *ppos) {
-	int ret = proc_dou8vec_minmax(table, write, buffer, lenp, ppos);
-	if (ret || !write)
-		return ret;
-
-	reset_task_weights_bore();
-
-	return 0;
-}
 #endif // CONFIG_SCHED_BORE
 
 static __always_inline
@@ -1050,6 +1020,59 @@ static void update_curr_fair(struct rq *rq)
 {
 	update_curr(cfs_rq_of(&rq->curr->se));
 }
+
+#ifdef CONFIG_SCHED_BORE
+static DEFINE_MUTEX(sched_bore_mutex);
+
+static void reset_task_weights_bore(void)
+{
+	struct task_struct *group, *task;
+	struct rq_flags rf;
+	struct rq *rq;
+
+	rcu_read_lock();
+	for_each_process_thread(group, task) {
+		struct sched_entity *se = &task->se;
+
+		rq = task_rq_lock(task, &rf);
+		if (task->sched_class != &fair_sched_class ||
+		    task_has_idle_policy(task) || READ_ONCE(task->exit_state) ||
+		    READ_ONCE(task->state) == TASK_NEW)
+			goto unlock;
+
+		if (se->on_rq && cfs_rq_of(se)->curr == se) {
+			update_rq_clock(rq);
+			update_curr(cfs_rq_of(se));
+		}
+		reweight_bore_task(task);
+unlock:
+		task_rq_unlock(rq, task, &rf);
+	}
+	rcu_read_unlock();
+}
+
+int sched_bore_update_handler(struct ctl_table *table, int write,
+			      void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table local = *table;
+	u8 enabled;
+	int ret;
+
+	if (write)
+		mutex_lock(&sched_bore_mutex);
+	enabled = READ_ONCE(sched_bore);
+	local.data = &enabled;
+	ret = proc_dou8vec_minmax(&local, write, buffer, lenp, ppos);
+	if (write) {
+		if (!ret && enabled != sched_bore) {
+			WRITE_ONCE(sched_bore, enabled);
+			reset_task_weights_bore();
+		}
+		mutex_unlock(&sched_bore_mutex);
+	}
+	return ret;
+}
+#endif
 
 static inline void
 update_stats_wait_start(struct cfs_rq *cfs_rq, struct sched_entity *se)
