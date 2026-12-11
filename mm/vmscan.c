@@ -1987,8 +1987,11 @@ static unsigned noinline_for_stack move_pages_to_lru(struct lruvec *lruvec,
 		lru = page_lru(page);
 		nr_pages = thp_nr_pages(page);
 
-		update_lru_size(lruvec, lru, page_zonenum(page), nr_pages);
-		list_add(&page->lru, &lruvec->lists[lru]);
+		/* Keep returned pages visible to subsequent MGLRU scans. */
+		if (!lru_gen_add_page(lruvec, page, false)) {
+			update_lru_size(lruvec, lru, page_zonenum(page), nr_pages);
+			list_add(&page->lru, &lruvec->lists[lru]);
+		}
 		trace_android_vh_add_page_to_lrulist(page, false, lru);
 		nr_moved += nr_pages;
 		if (PageActive(page))
