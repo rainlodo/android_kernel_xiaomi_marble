@@ -4625,6 +4625,7 @@ static bool should_abort_scan(struct lruvec *lruvec, unsigned long seq,
 static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 {
 	struct blk_plug plug;
+	bool started = !current_is_kswapd();
 	bool need_aging = false;
 	bool need_swapping = false;
 	bool need_writeback = false;
@@ -4633,9 +4634,11 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	unsigned long reclaimed = sc->nr_reclaimed;
 	DEFINE_MAX_SEQ(lruvec);
 
-	blk_start_plug(&plug);
-
-	set_mm_walk(lruvec_pgdat(lruvec));
+	/* Direct reclaim can age pages while deciding how much to scan. */
+	if (started) {
+		blk_start_plug(&plug);
+		set_mm_walk(lruvec_pgdat(lruvec));
+	}
 
 	while (true) {
 		int delta;
@@ -4652,6 +4655,12 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 		nr_to_scan = get_nr_to_scan(lruvec, sc, swappiness, &need_aging);
 		if (!nr_to_scan)
 			goto done;
+
+		if (!started) {
+			blk_start_plug(&plug);
+			set_mm_walk(lruvec_pgdat(lruvec));
+			started = true;
+		}
 
 		delta = evict_pages(lruvec, sc, swappiness, &need_swapping, writeback);
 		if (!delta)
@@ -4671,9 +4680,10 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	if (sc->nr_reclaimed - reclaimed >= MIN_LRU_BATCH && !need_aging)
 		sc->memcgs_need_aging = false;
 done:
-	clear_mm_walk();
-
-	blk_finish_plug(&plug);
+	if (started) {
+		clear_mm_walk();
+		blk_finish_plug(&plug);
+	}
 
 	if (!need_writeback)
 		return;
