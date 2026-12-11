@@ -11,6 +11,7 @@ on:
       - marble-arm64-tlb-batch
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
+      - marble-mglru-final-put-only
     tags:
       - 'GlowR-*'
   workflow_dispatch:
