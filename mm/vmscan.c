@@ -4274,8 +4274,8 @@ static bool isolate_page(struct page *page, struct scan_control *sc,
 	 * taking lru_lock, and a page-table walker can promote it without
 	 * the lock.
 	 */
-	old_flags = READ_ONCE(page->flags);
 	do {
+		old_flags = READ_ONCE(page->flags);
 		if (!(old_flags & BIT(PG_lru))) {
 			put_page(page);
 			return false;
@@ -4286,7 +4286,7 @@ static bool isolate_page(struct page *page, struct scan_control *sc,
 		/* Keep the tier of a referenced page, see MAX_NR_TIERS. */
 		if (!(old_flags & BIT(PG_referenced)))
 			new_flags &= ~(LRU_REFS_MASK | LRU_REFS_FLAGS);
-	} while (!try_cmpxchg(&page->flags, &old_flags, new_flags));
+	} while (cmpxchg(&page->flags, old_flags, new_flags) != old_flags);
 
 	gen = ((old_flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
 	VM_WARN_ON_ONCE_PAGE(gen < 0, page);
