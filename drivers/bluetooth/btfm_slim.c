@@ -79,7 +79,7 @@ int btfm_slim_read(struct btfmslim *btfmslim, uint32_t reg, uint8_t pgd)
 				&btfmslim->slim_ifd, reg_addr);
 		BTFMSLIM_DBG("Read 0x%02x from reg 0x%x", ret, reg_addr);
 		mutex_unlock(&btfmslim->xfer_lock);
-		if (ret > 0)
+		if (ret >= 0)
 			break;
 		usleep_range(5000, 5100);
 	}
@@ -162,11 +162,11 @@ static int btfm_slim_disable_ports(struct btfmslim *btfmslim,
 static int btfm_slim_unprepare_stream(struct slim_stream_runtime *stream,
 				      bool rxport, unsigned int rate)
 {
-	bool a2dp_rate = rate == 44100 || rate == 88200;
+	bool disconnect_first = rxport && (rate == 44100 || rate == 88200);
 	int ret = 0;
 	int err;
 
-	if (rxport && a2dp_rate) {
+	if (disconnect_first) {
 		ret = slim_stream_unprepare_disconnect_port(stream, true, false);
 		if (ret)
 			BTFMSLIM_ERR("failed to disconnect SLIMbus ports: %d", ret);
@@ -177,7 +177,7 @@ static int btfm_slim_unprepare_stream(struct slim_stream_runtime *stream,
 		BTFMSLIM_ERR("failed to disable SLIMbus stream: %d", err);
 		if (!ret)
 			ret = err;
-		if (!a2dp_rate) {
+		if (!disconnect_first) {
 			err = slim_stream_unprepare_disconnect_port(stream,
 								    true, false);
 			if (err)
