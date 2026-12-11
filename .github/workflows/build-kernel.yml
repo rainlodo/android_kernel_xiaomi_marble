@@ -12,6 +12,7 @@ on:
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
       - marble-mglru-isolation-final-lru-release
+      - marble-mglru-empty-putback
       - marble-reclaim-page-free-batches
       - marble-mglru-isolation-accounting
     tags:
