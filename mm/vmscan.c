@@ -4486,6 +4486,7 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 	int type;
 	int scanned;
 	int reclaimed;
+	bool lru_locked;
 	LIST_HEAD(list);
 	struct page *page;
 	enum vm_event_item item;
@@ -4523,13 +4524,17 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 			SetPageActive(page);
 	}
 
-	spin_lock_irq(&lruvec->lru_lock);
-
-	move_pages_to_lru(lruvec, &list);
-
 	walk = current->reclaim_state->mm_walk;
-	if (walk && walk->batched)
-		reset_batch_size(lruvec, walk);
+	lru_locked = !list_empty(&list) || (walk && walk->batched);
+	if (lru_locked) {
+		spin_lock_irq(&lruvec->lru_lock);
+		move_pages_to_lru(lruvec, &list);
+		if (walk && walk->batched)
+			reset_batch_size(lruvec, walk);
+	} else {
+		/* The per-CPU event counters still require IRQ protection. */
+		local_irq_disable();
+	}
 
 	item = current_is_kswapd() ? PGSTEAL_KSWAPD : PGSTEAL_DIRECT;
 	if (!cgroup_reclaim(sc))
@@ -4537,10 +4542,15 @@ static int evict_pages(struct lruvec *lruvec, struct scan_control *sc, int swapp
 	__count_memcg_events(memcg, item, reclaimed);
 	__count_vm_events(PGSTEAL_ANON + type, reclaimed);
 
-	spin_unlock_irq(&lruvec->lru_lock);
+	if (lru_locked)
+		spin_unlock_irq(&lruvec->lru_lock);
+	else
+		local_irq_enable();
 
-	mem_cgroup_uncharge_list(&list);
-	free_unref_page_list(&list);
+	if (!list_empty(&list)) {
+		mem_cgroup_uncharge_list(&list);
+		free_unref_page_list(&list);
+	}
 
 	sc->nr_reclaimed += reclaimed;
 
