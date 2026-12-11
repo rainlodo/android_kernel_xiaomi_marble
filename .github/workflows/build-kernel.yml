@@ -12,6 +12,7 @@ on:
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
       - marble-mglru-final-lru-release
+      - marble-mglru-low-swap
     tags:
       - 'GlowR-*'
   workflow_dispatch:
