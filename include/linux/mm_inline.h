@@ -298,12 +298,13 @@ static __always_inline void add_page_to_lru_list_tail(struct page *page,
 	list_add_tail(&page->lru, &lruvec->lists[lru]);
 }
 
-static __always_inline void del_page_from_lru_list(struct page *page,
-				struct lruvec *lruvec, enum lru_list lru)
+static __always_inline void __del_page_from_lru_list(struct page *page,
+						     struct lruvec *lruvec,
+						     enum lru_list lru, bool reclaiming)
 {
 	trace_android_vh_del_page_from_lrulist(page, false, lru);
 
-	if (lru_gen_del_page(lruvec, page, false))
+	if (lru_gen_del_page(lruvec, page, reclaiming))
 		return;
 
 	if (lru_gen_enabled() && mem_cgroup_get_zone_lru_size(lruvec, lru,
@@ -317,6 +318,12 @@ static __always_inline void del_page_from_lru_list(struct page *page,
 
 	list_del(&page->lru);
 	update_lru_size(lruvec, lru, page_zonenum(page), -thp_nr_pages(page));
+}
+
+static __always_inline void del_page_from_lru_list(struct page *page,
+						   struct lruvec *lruvec, enum lru_list lru)
+{
+	__del_page_from_lru_list(page, lruvec, lru, false);
 }
 
 /**
@@ -356,6 +363,13 @@ static __always_inline enum lru_list page_off_lru(struct page *page)
 		}
 	}
 	return lru;
+}
+
+static __always_inline void del_page_from_lru_list_for_free(struct page *page,
+							    struct lruvec *lruvec)
+{
+	/* Do not preserve PG_active for migration on the final put. */
+	__del_page_from_lru_list(page, lruvec, page_off_lru(page), true);
 }
 
 /**
