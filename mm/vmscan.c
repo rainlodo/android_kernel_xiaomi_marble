@@ -4633,8 +4633,6 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 	unsigned long reclaimed = sc->nr_reclaimed;
 	DEFINE_MAX_SEQ(lruvec);
 
-	lru_add_drain();
-
 	blk_start_plug(&plug);
 
 	set_mm_walk(lruvec_pgdat(lruvec));
@@ -5347,7 +5345,8 @@ static void lru_gen_shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc
 
 #endif /* CONFIG_LRU_GEN */
 
-static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
+static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc,
+			  bool *lru_gen_drained)
 {
 	unsigned long nr[NR_LRU_LISTS];
 	unsigned long targets[NR_LRU_LISTS];
@@ -5359,6 +5358,11 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	struct blk_plug plug;
 
 	if (lru_gen_enabled()) {
+		/* Drain the local pagevecs once for this memcg traversal. */
+		if (!*lru_gen_drained) {
+			lru_add_drain();
+			*lru_gen_drained = true;
+		}
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
@@ -5539,6 +5543,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct mem_cgroup *target_memcg = sc->target_mem_cgroup;
 	struct mem_cgroup *memcg;
+	bool lru_gen_drained = false;
 
 	memcg = mem_cgroup_iter(target_memcg, NULL, NULL);
 	do {
@@ -5584,7 +5589,7 @@ static void shrink_node_memcgs(pg_data_t *pgdat, struct scan_control *sc)
 		reclaimed = sc->nr_reclaimed;
 		scanned = sc->nr_scanned;
 
-		shrink_lruvec(lruvec, sc);
+		shrink_lruvec(lruvec, sc, &lru_gen_drained);
 
 		shrink_slab(sc->gfp_mask, pgdat->node_id, memcg,
 			    sc->priority);
@@ -6222,6 +6227,7 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 						unsigned long *nr_scanned)
 {
 	struct lruvec *lruvec = mem_cgroup_lruvec(memcg, pgdat);
+	bool lru_gen_drained = false;
 	struct scan_control sc = {
 		.nr_to_reclaim = SWAP_CLUSTER_MAX,
 		.target_mem_cgroup = memcg,
@@ -6246,7 +6252,7 @@ unsigned long mem_cgroup_shrink_node(struct mem_cgroup *memcg,
 	 * will pick up pages from other mem cgroup's as well. We hack
 	 * the priority and make it zero.
 	 */
-	shrink_lruvec(lruvec, &sc);
+	shrink_lruvec(lruvec, &sc, &lru_gen_drained);
 
 	trace_mm_vmscan_memcg_softlimit_reclaim_end(sc.nr_reclaimed);
 
