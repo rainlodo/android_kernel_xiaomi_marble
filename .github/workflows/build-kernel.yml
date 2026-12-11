@@ -11,6 +11,7 @@ on:
       - marble-arm64-tlb-batch
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
+      - marble-mglru-isolation-final-lru-release
       - marble-reclaim-page-free-batches
       - marble-mglru-isolation-accounting
     tags:
