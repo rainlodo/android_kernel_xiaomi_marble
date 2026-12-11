@@ -4248,9 +4248,10 @@ static bool sort_page(struct lruvec *lruvec, struct page *page, struct scan_cont
 	return false;
 }
 
-static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_control *sc)
+static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_control *sc,
+			 int isolated_by_gen[MAX_NR_GENS])
 {
-	bool success;
+	int gen;
 
 	/* unmapping inhibited */
 	if (!sc->may_unmap && page_mapped(page))
@@ -4289,9 +4290,11 @@ static bool isolate_page(struct lruvec *lruvec, struct page *page, struct scan_c
 	ClearPageReclaim(page);
 	ClearPageReferenced(page);
 
-	success = lru_gen_del_page(lruvec, page, true);
-	VM_WARN_ON_ONCE_PAGE(!success, page);
-
+	/* A page-table walker can promote the page without taking lru_lock. */
+	gen = lru_gen_clear_flags(lruvec, page, true);
+	VM_WARN_ON_ONCE_PAGE(gen < 0, page);
+	if (likely(gen >= 0))
+		isolated_by_gen[gen] += thp_nr_pages(page);
 	return true;
 }
 
@@ -4319,7 +4322,9 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 
 	for (i = MAX_NR_ZONES; i > 0; i--) {
 		LIST_HEAD(moved);
+		int old_gen;
 		int skipped = 0;
+		int isolated_by_gen[MAX_NR_GENS] = {};
 		int zone = (sc->reclaim_idx + i) % MAX_NR_ZONES;
 		struct list_head *head = &lrugen->lists[gen][type][zone];
 
@@ -4336,8 +4341,8 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 
 			if (sort_page(lruvec, page, sc, tier, blocked))
 				sorted += delta;
-			else if (isolate_page(lruvec, page, sc)) {
-				list_add(&page->lru, list);
+			else if (isolate_page(lruvec, page, sc, isolated_by_gen)) {
+				list_move(&page->lru, list);
 				isolated += delta;
 			} else {
 				list_move(&page->lru, &moved);
@@ -4346,6 +4351,14 @@ static int scan_pages(struct lruvec *lruvec, struct scan_control *sc,
 
 			if (!--remaining || max(isolated, skipped) >= MIN_LRU_BATCH)
 				break;
+		}
+
+		for (old_gen = 0; old_gen < MAX_NR_GENS; old_gen++) {
+			int delta = isolated_by_gen[old_gen];
+
+			if (delta)
+				lru_gen_update_size_delta(lruvec, type, zone, delta,
+							  old_gen, -1);
 		}
 
 		if (skipped) {

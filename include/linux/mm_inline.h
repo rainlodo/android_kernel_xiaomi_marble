@@ -124,12 +124,9 @@ static inline bool lru_gen_is_active(struct lruvec *lruvec, int gen)
 	return gen == lru_gen_from_seq(max_seq) || gen == lru_gen_from_seq(max_seq - 1);
 }
 
-static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
-				       int old_gen, int new_gen)
+static inline void lru_gen_update_size_delta(struct lruvec *lruvec, int type, int zone,
+					     int delta, int old_gen, int new_gen)
 {
-	int type = page_is_file_lru(page);
-	int zone = page_zonenum(page);
-	int delta = thp_nr_pages(page);
 	enum lru_list lru = type * LRU_INACTIVE_FILE;
 	struct lru_gen_struct *lrugen = &lruvec->lrugen;
 
@@ -168,6 +165,13 @@ static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
 
 	/* demotion requires isolation, e.g., lru_deactivate_fn() */
 	VM_WARN_ON_ONCE(lru_gen_is_active(lruvec, old_gen) && !lru_gen_is_active(lruvec, new_gen));
+}
+
+static inline void lru_gen_update_size(struct lruvec *lruvec, struct page *page,
+				       int old_gen, int new_gen)
+{
+	lru_gen_update_size_delta(lruvec, page_is_file_lru(page), page_zonenum(page),
+				  thp_nr_pages(page), old_gen, new_gen);
 }
 
 static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
@@ -216,13 +220,13 @@ static inline bool lru_gen_add_page(struct lruvec *lruvec, struct page *page, bo
 	return true;
 }
 
-static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
+static inline int lru_gen_clear_flags(struct lruvec *lruvec, struct page *page, bool reclaiming)
 {
 	unsigned long flags;
 	int gen = page_lru_gen(page);
 
 	if (gen < 0)
-		return false;
+		return gen;
 
 	VM_WARN_ON_ONCE_PAGE(PageActive(page), page);
 	VM_WARN_ON_ONCE_PAGE(PageUnevictable(page), page);
@@ -230,7 +234,15 @@ static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bo
 	/* for migrate_page_states() */
 	flags = !reclaiming && lru_gen_is_active(lruvec, gen) ? BIT(PG_active) : 0;
 	flags = set_mask_bits(&page->flags, LRU_GEN_MASK, flags);
-	gen = ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+	return ((flags & LRU_GEN_MASK) >> LRU_GEN_PGOFF) - 1;
+}
+
+static inline bool lru_gen_del_page(struct lruvec *lruvec, struct page *page, bool reclaiming)
+{
+	int gen = lru_gen_clear_flags(lruvec, page, reclaiming);
+
+	if (gen < 0)
+		return false;
 
 	lru_gen_update_size(lruvec, page, gen, -1);
 	list_del(&page->lru);
