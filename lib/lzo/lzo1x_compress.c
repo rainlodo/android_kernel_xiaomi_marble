@@ -14,9 +14,32 @@
 
 #include <linux/module.h>
 #include <linux/kernel.h>
+#include <linux/string.h>
 #include <asm/unaligned.h>
 #include <linux/lzo.h>
 #include "lzodefs.h"
+
+static __always_inline unsigned char *
+copy_literals(unsigned char *dst, const unsigned char *src, size_t len)
+{
+	/* The arm64 bulk copy loop moves 64 bytes per iteration. */
+	if (IS_ENABLED(CONFIG_ARM64) && len >= 256) {
+		memmove(dst, src, len);
+		return dst + len;
+	}
+
+	for (; len >= 16; len -= 16) {
+		COPY8(dst, src);
+		COPY8(dst + 8, src + 8);
+		dst += 16;
+		src += 16;
+	}
+	while (len) {
+		*dst++ = *src++;
+		len--;
+	}
+	return dst;
+}
 
 static noinline size_t
 lzo1x_1_do_compress(const unsigned char *in, size_t in_len,
@@ -137,16 +160,7 @@ next:
 					}
 					*op++ = tt;
 				}
-				do {
-					COPY8(op, ii);
-					COPY8(op + 8, ii + 8);
-					op += 16;
-					ii += 16;
-					t -= 16;
-				} while (t >= 16);
-				if (t > 0) do {
-					*op++ = *ii++;
-				} while (--t > 0);
+				op = copy_literals(op, ii, t);
 			}
 		}
 
@@ -358,16 +372,7 @@ int lzogeneric1x_1_compress(const unsigned char *in, size_t in_len,
 			}
 			*op++ = tt;
 		}
-		if (t >= 16) do {
-			COPY8(op, ii);
-			COPY8(op + 8, ii + 8);
-			op += 16;
-			ii += 16;
-			t -= 16;
-		} while (t >= 16);
-		if (t > 0) do {
-			*op++ = *ii++;
-		} while (--t > 0);
+		op = copy_literals(op, ii, t);
 	}
 
 	*op++ = M4_MARKER | 1;
