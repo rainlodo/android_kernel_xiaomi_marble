@@ -585,9 +585,11 @@ struct mm_struct {
 		 * moving a PROT_NONE or PROT_NUMA mapped page.
 		 */
 		atomic_t tlb_flush_pending;
-#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+#if defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH) && \
+	!(defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE))
 		/* See flush_tlb_batched_pending() */
-		bool tlb_flush_batched;
+		atomic_t tlb_flush_batch_pending;
+		atomic_t tlb_flush_batch_flushed;
 #endif
 		struct uprobes_state uprobes_state;
 #ifdef CONFIG_HUGETLB_PAGE
@@ -618,7 +620,14 @@ struct mm_struct {
 #endif /* CONFIG_LRU_GEN */
 #endif
 
+#if defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH) && \
+	defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE)
+		/* See flush_tlb_batched_pending() */
+		ANDROID_KABI_USE2(1, atomic_t tlb_flush_batch_pending,
+				 atomic_t tlb_flush_batch_flushed);
+#else
 		ANDROID_KABI_RESERVE(1);
+#endif
 	} __randomize_layout;
 
 	/*
@@ -711,9 +720,13 @@ extern void tlb_gather_mmu(struct mmu_gather *tlb, struct mm_struct *mm,
 extern void tlb_finish_mmu(struct mmu_gather *tlb,
 				unsigned long start, unsigned long end);
 
-static inline void init_tlb_flush_pending(struct mm_struct *mm)
+static inline void mm_init_tlb_flush(struct mm_struct *mm)
 {
 	atomic_set(&mm->tlb_flush_pending, 0);
+#ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+	atomic_set(&mm->tlb_flush_batch_pending, 0);
+	atomic_set(&mm->tlb_flush_batch_flushed, 0);
+#endif
 }
 
 static inline void inc_tlb_flush_pending(struct mm_struct *mm)

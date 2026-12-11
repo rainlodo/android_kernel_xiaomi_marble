@@ -1221,7 +1221,13 @@ struct task_struct {
 	unsigned long rseq_event_mask;
 #endif
 
+#if defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE) && \
+	defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH) && !defined(__GENKSYMS__)
+	/* Preserve the existing zero-size member at its original offset. */
+	struct {}			tlb_ubc;
+#else
 	struct tlbflush_unmap_batch	tlb_ubc;
+#endif
 
 	union {
 		refcount_t		rcu_users;
@@ -1407,7 +1413,12 @@ struct task_struct {
 #else
 	ANDROID_KABI_RESERVE(2);
 #endif
+#if defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE) && \
+	defined(CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH)
+	ANDROID_KABI_USE(3, struct tlbflush_unmap_batch tlb_reclaim_batch);
+#else
 	ANDROID_KABI_RESERVE(3);
+#endif
 	ANDROID_KABI_RESERVE(4);
 	ANDROID_KABI_RESERVE(5);
 	ANDROID_KABI_RESERVE(6);

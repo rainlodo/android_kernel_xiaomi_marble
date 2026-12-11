@@ -607,6 +607,15 @@ void page_unlock_anon_vma_read(struct anon_vma *anon_vma)
 }
 
 #ifdef CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH
+static struct tlbflush_unmap_batch *current_tlb_batch(void)
+{
+#if defined(CONFIG_ARM64) && defined(CONFIG_ANDROID_KABI_RESERVE)
+	return &current->tlb_reclaim_batch;
+#else
+	return &current->tlb_ubc;
+#endif
+}
+
 /*
  * Flush TLB entries for recently unmapped pages from remote CPUs. It is
  * important if a PTE was dirty when it was unmapped that it's flushed
@@ -615,7 +624,7 @@ void page_unlock_anon_vma_read(struct anon_vma *anon_vma)
  */
 void try_to_unmap_flush(void)
 {
-	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+	struct tlbflush_unmap_batch *tlb_ubc = current_tlb_batch();
 
 	if (!tlb_ubc->flush_required)
 		return;
@@ -628,52 +637,65 @@ void try_to_unmap_flush(void)
 /* Flush iff there are potentially writable TLB entries that can race with IO */
 void try_to_unmap_flush_dirty(void)
 {
-	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+	struct tlbflush_unmap_batch *tlb_ubc = current_tlb_batch();
 
 	if (tlb_ubc->writable)
 		try_to_unmap_flush();
 }
 
-static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable)
+static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+				       unsigned long address)
 {
-	struct tlbflush_unmap_batch *tlb_ubc = &current->tlb_ubc;
+	struct tlbflush_unmap_batch *tlb_ubc = current_tlb_batch();
+	unsigned int pending, flushed;
 
-	arch_tlbbatch_add_mm(&tlb_ubc->arch, mm);
+	if (!pte_accessible(mm, pteval))
+		return;
+
+	arch_tlbbatch_add_pending(&tlb_ubc->arch, mm, address);
 	tlb_ubc->flush_required = true;
 
 	/*
-	 * Ensure compiler does not re-order the setting of tlb_flush_batched
-	 * before the PTE is cleared.
+	 * Keep the counter update after the PTE clear. The architecture's
+	 * batch hook has already ordered the PTE update before invalidation.
 	 */
 	barrier();
-	mm->tlb_flush_batched = true;
+	atomic_inc(&mm->tlb_flush_batch_pending);
+	pending = atomic_read(&mm->tlb_flush_batch_pending);
+	flushed = atomic_read(&mm->tlb_flush_batch_flushed);
+	/*
+	 * A task can flush its own batch without updating this mm. Keep the
+	 * pending count from wrapping around to the last flushed value.
+	 */
+	if (unlikely(pending - flushed > INT_MAX))
+		atomic_set_release(&mm->tlb_flush_batch_flushed, pending - 1);
 
 	/*
 	 * If the PTE was dirty then it's best to assume it's writable. The
 	 * caller must use try_to_unmap_flush_dirty() or try_to_unmap_flush()
 	 * before the page is queued for IO.
 	 */
-	if (writable)
+	if (pte_dirty(pteval))
 		tlb_ubc->writable = true;
 }
 
 /*
  * Returns true if the TLB flush should be deferred to the end of a batch of
- * unmap operations to reduce IPIs.
+ * unmap operations.
  */
-static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
+static bool should_defer_flush(struct mm_struct *mm, struct page *page,
+			      enum ttu_flags flags)
 {
-	bool should_defer = false;
-
 	if (!(flags & TTU_BATCH_FLUSH))
 		return false;
 
-	/* If remote CPUs need to be flushed then defer batch the flush */
-	if (cpumask_any_but(mm_cpumask(mm), get_cpu()) < nr_cpu_ids)
-		should_defer = true;
-	put_cpu();
+	/* Keep this ARM64 backport limited to base pages with a swap entry. */
+	if (IS_ENABLED(CONFIG_ARM64) &&
+	    (!PageAnon(page) || !PageSwapCache(page) ||
+	     PageTransCompound(page) || PageKsm(page)))
+		return false;
 
-	return should_defer;
+	return arch_tlbbatch_should_defer(mm);
 }
 
 /*
@@ -687,29 +709,33 @@ static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
  * if required. This will cost one additional flush per reclaim cycle paid
  * by the first operation at risk such as mprotect and mumap.
  *
- * This must be called under the PTL so that an access to tlb_flush_batched
- * that is potentially a "reclaim vs mprotect/munmap/etc" race will synchronise
- * via the PTL.
+ * Call under the PTL to synchronize with reclaim of the same PTEs.
  */
 void flush_tlb_batched_pending(struct mm_struct *mm)
 {
-	if (data_race(mm->tlb_flush_batched)) {
-		flush_tlb_mm(mm);
+	/*
+	 * Read flushed first, pairing with the release store that advances it
+	 * on wraparound. Never pair a newer flushed value with older pending.
+	 */
+	const int flushed = atomic_read_acquire(&mm->tlb_flush_batch_flushed);
+	const int pending = atomic_read(&mm->tlb_flush_batch_pending);
 
-		/*
-		 * Do not allow the compiler to re-order the clearing of
-		 * tlb_flush_batched before the tlb is flushed.
-		 */
-		barrier();
-		mm->tlb_flush_batched = false;
-	}
+	if (pending == flushed)
+		return;
+
+	/* ARM64 needs an MM-wide TLBI when the issuer may be on another CPU. */
+	flush_tlb_mm(mm);
+	/* A racing flusher that stores an older count can only add a flush. */
+	atomic_set(&mm->tlb_flush_batch_flushed, pending);
 }
 #else
-static void set_tlb_ubc_flush_pending(struct mm_struct *mm, bool writable)
+static void set_tlb_ubc_flush_pending(struct mm_struct *mm, pte_t pteval,
+				       unsigned long address)
 {
 }
 
-static bool should_defer_flush(struct mm_struct *mm, enum ttu_flags flags)
+static bool should_defer_flush(struct mm_struct *mm, struct page *page,
+			      enum ttu_flags flags)
 {
 	return false;
 }
@@ -1633,7 +1659,7 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 
 		/* Nuke the page table entry. */
 		flush_cache_page(vma, address, pte_pfn(*pvmw.pte));
-		if (should_defer_flush(mm, flags)) {
+		if (should_defer_flush(mm, page, flags)) {
 			/*
 			 * We clear the PTE but do not flush so potentially
 			 * a remote CPU could still be writing to the page.
@@ -1644,7 +1670,7 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			 */
 			pteval = ptep_get_and_clear(mm, address, pvmw.pte);
 
-			set_tlb_ubc_flush_pending(mm, pte_dirty(pteval));
+			set_tlb_ubc_flush_pending(mm, pteval, address);
 		} else {
 			pteval = ptep_clear_flush(vma, address, pvmw.pte);
 		}
