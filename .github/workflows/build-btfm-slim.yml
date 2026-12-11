@@ -2,7 +2,7 @@ name: Build marble Bluetooth SLIMbus module
 
 on:
   push:
-    branches: [marble-btfm-route-fix]
+    branches: [marble-btfm-route-fix, marble-btfm-defer-reset-startup]
   workflow_dispatch:
 
 permissions:
