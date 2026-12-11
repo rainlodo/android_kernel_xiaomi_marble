@@ -86,6 +86,7 @@ extern int btfm_feedback_ch_setting;
  * else: Fail
  */
 int btfm_slim_hw_init(struct btfmslim *btfmslim);
+int btfm_slim_hw_startup(struct btfmslim *btfmslim);
 
 /**
  * btfm_slim_write: write value to pgd or ifd device

@@ -100,7 +100,7 @@ static int btfm_slim_dai_startup(struct snd_pcm_substream *substream,
 
 	BTFMSLIM_DBG("substream = %s  stream = %d dai->name = %s",
 		 substream->name, substream->stream, dai->name);
-	ret = btfm_slim_hw_init(btfmslim);
+	ret = btfm_slim_hw_startup(btfmslim);
 	return ret;
 }
 

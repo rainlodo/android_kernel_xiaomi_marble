@@ -559,6 +559,22 @@ error:
 	return ret;
 }
 
+int btfm_slim_hw_startup(struct btfmslim *btfmslim)
+{
+	int ret = 0;
+
+	if (!btfmslim)
+		return -EINVAL;
+
+	mutex_lock(&btfmslim->io_lock);
+	/* Prepare will wait for a pending reset before accessing the bus. */
+	if (!ktime_before(ktime_get(), btfmslim->port_open_after))
+		ret = btfm_slim_hw_init_locked(btfmslim);
+	mutex_unlock(&btfmslim->io_lock);
+
+	return ret;
+}
+
 int btfm_slim_hw_init(struct btfmslim *btfmslim)
 {
 	int ret;
