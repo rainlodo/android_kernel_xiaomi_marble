@@ -3,12 +3,13 @@ name: Build & Release GlowR Kernel
 # 触发方式：
 #   1) 推送 tag（GlowR-*）    -> 构建 + 自动发布 Release
 #   2) 手动 workflow_dispatch -> 填了版本号就发布，留空则只构建不发布
-#   3) 推送 ARM64 TLB 批处理基线或候选分支 -> 构建测试包
+#   3) 推送 ARM64 TLB 或 MGLRU 回收测试分支 -> 构建测试包
 on:
   push:
     branches:
       - marble-arm64-tlb-batch-baseline
       - marble-arm64-tlb-batch
+      - marble-mglru-skip-legacy-scan
     tags:
       - 'GlowR-*'
   workflow_dispatch:
