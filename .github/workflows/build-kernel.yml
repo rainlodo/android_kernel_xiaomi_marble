@@ -12,6 +12,7 @@ on:
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
       - marble-reclaim-page-free-batches
+      - marble-mglru-isolation-accounting
     tags:
       - 'GlowR-*'
   workflow_dispatch:
