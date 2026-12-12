@@ -2812,8 +2812,11 @@ static int __init allow_file_spec_access_setup(char *str)
 }
 __setup("allow_file_spec_access", allow_file_spec_access_setup);
 
-static bool vmf_allows_speculation(struct vm_fault *vmf)
+static bool vmf_allows_speculation(struct vm_fault *vmf, bool shmem_only)
 {
+	if (shmem_only && !vma_is_shmem(vmf->vma))
+		return false;
+
 	if (vma_is_anonymous(vmf->vma)) {
 		/*
 		 * __anon_vma_prepare() requires the mmap_sem to be held
@@ -2827,7 +2830,7 @@ static bool vmf_allows_speculation(struct vm_fault *vmf)
 		return true;
 	}
 
-	if (!allow_file_spec_access) {
+	if (!allow_file_spec_access && !shmem_only) {
 		/*
 		 * Can't call vm_ops service has we don't know what they would
 		 * do with the VMA.
@@ -2879,7 +2882,7 @@ inline bool pte_map_lock_addr(struct vm_fault *vmf, unsigned long addr)
 	return true;
 }
 
-static inline bool vmf_allows_speculation(struct vm_fault *vmf)
+static inline bool vmf_allows_speculation(struct vm_fault *vmf, bool shmem_only)
 {
 	return false;
 }
@@ -4409,7 +4412,7 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	return vmf->vma->vm_ops->map_pages(vmf, start_pgoff, end_pgoff);
 }
 
-static vm_fault_t do_read_fault(struct vm_fault *vmf)
+static vm_fault_t do_read_fault(struct vm_fault *vmf, bool cached_only)
 {
 	struct vm_area_struct *vma = vmf->vma;
 	vm_fault_t ret = 0;
@@ -4430,6 +4433,9 @@ static vm_fault_t do_read_fault(struct vm_fault *vmf)
 				return ret;
 		}
 	}
+	if (cached_only)
+		return VM_FAULT_RETRY;
+
 	trace_android_vh_do_read_fault(vmf, fault_around_bytes);
 
 	ret = __do_fault(vmf);
@@ -4560,7 +4566,7 @@ static vm_fault_t do_fault(struct vm_fault *vmf)
 			pte_unmap_unlock(vmf->pte, vmf->ptl);
 		}
 	} else if (!(vmf->flags & FAULT_FLAG_WRITE))
-		ret = do_read_fault(vmf);
+		ret = do_read_fault(vmf, false);
 	else if (!(vmf->vma_flags & VM_SHARED))
 		ret = do_cow_fault(vmf);
 	else
@@ -4821,7 +4827,7 @@ skip_pmd_checks:
 		if (vma_is_anonymous(vmf->vma))
 			return do_anonymous_page(vmf);
 		else if ((vmf->flags & FAULT_FLAG_SPECULATIVE) &&
-				!vmf_allows_speculation(vmf))
+				!vmf_allows_speculation(vmf, false))
 			return VM_FAULT_RETRY;
 		else
 			return do_fault(vmf);
@@ -5064,7 +5070,7 @@ static inline void mm_account_fault(struct pt_regs *regs,
  */
 static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 				unsigned long address, unsigned int flags,
-				struct vm_area_struct *vma)
+				struct vm_area_struct *vma, bool shmem_only)
 {
 	struct vm_fault vmf = {
 		.address = address,
@@ -5098,6 +5104,9 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 	vmf.vma_page_prot = READ_ONCE(vmf.vma->vm_page_prot);
 	vmf.sequence = seq;
 
+	if (shmem_only && !vma_is_shmem(vma))
+		return VM_FAULT_RETRY;
+
 #ifdef CONFIG_USERFAULTFD
 	/*
 	 * Only support SPF for SIGBUS+MISSING userfaults in private anonymous
@@ -5117,7 +5126,7 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 	}
 #endif
 
-	if (!vmf_allows_speculation(&vmf))
+	if (!vmf_allows_speculation(&vmf, shmem_only))
 		return VM_FAULT_RETRY;
 
 	if (vmf.vma_flags & VM_GROWSDOWN || vmf.vma_flags & VM_GROWSUP) {
@@ -5230,6 +5239,10 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 	if (pte_none(vmf.orig_pte)) {
 		pte_unmap(vmf.pte);
 		vmf.pte = NULL;
+	} else if (shmem_only) {
+		pte_unmap(vmf.pte);
+		local_irq_enable();
+		return VM_FAULT_RETRY;
 	}
 
 	vmf.flags = flags;
@@ -5248,8 +5261,14 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 		return VM_FAULT_RETRY;
 	}
 
+	if (shmem_only && !vmf_allows_speculation(&vmf, true))
+		return VM_FAULT_RETRY;
+
 	mem_cgroup_enter_user_fault();
-	ret = handle_pte_fault(&vmf);
+	if (shmem_only)
+		ret = do_read_fault(&vmf, true);
+	else
+		ret = handle_pte_fault(&vmf);
 	mem_cgroup_exit_user_fault();
 
 	if (ret != VM_FAULT_RETRY) {
@@ -5284,20 +5303,16 @@ out_segv:
 	return VM_FAULT_SIGSEGV;
 }
 
-vm_fault_t __handle_speculative_fault(struct mm_struct *mm,
-				unsigned long address, unsigned int flags,
-				struct vm_area_struct **vma,
-				struct pt_regs *regs)
+static vm_fault_t handle_speculative_vma_fault(struct mm_struct *mm,
+					       unsigned long address,
+					       unsigned int flags,
+					       struct vm_area_struct **vma,
+					       struct pt_regs *regs,
+					       bool shmem_only)
 {
 	vm_fault_t ret;
 
-	check_sync_rss_stat(current);
-
-	*vma = get_vma(mm, address);
-	if (!*vma)
-		return VM_FAULT_RETRY;
-
-	ret = ___handle_speculative_fault(mm, address, flags, *vma);
+	ret = ___handle_speculative_fault(mm, address, flags, *vma, shmem_only);
 
 	/*
 	 * If there is no need to retry, don't return the vma to the caller.
@@ -5309,6 +5324,42 @@ vm_fault_t __handle_speculative_fault(struct mm_struct *mm,
 	}
 
 	return ret;
+}
+
+vm_fault_t __handle_speculative_fault(struct mm_struct *mm,
+					unsigned long address, unsigned int flags,
+					struct vm_area_struct **vma,
+					struct pt_regs *regs)
+{
+	check_sync_rss_stat(current);
+
+	*vma = get_vma(mm, address);
+	if (!*vma)
+		return VM_FAULT_RETRY;
+
+	return handle_speculative_vma_fault(mm, address, flags, vma, regs, false);
+}
+
+vm_fault_t handle_contended_shmem_fault(struct mm_struct *mm,
+				       unsigned long address, unsigned int flags,
+				       struct vm_area_struct **vma,
+				       struct pt_regs *regs)
+{
+	struct vm_area_struct *current_vma;
+
+	if (allow_file_spec_access || !*vma || !(flags & FAULT_FLAG_USER) ||
+	    (flags & (FAULT_FLAG_WRITE | FAULT_FLAG_INSTRUCTION)) ||
+	    !vma_is_shmem(*vma))
+		return VM_FAULT_RETRY;
+
+	/* A writer can replace the VMA between the two attempts. */
+	current_vma = get_vma(mm, address);
+	if (!current_vma)
+		return VM_FAULT_RETRY;
+
+	put_vma(*vma);
+	*vma = current_vma;
+	return handle_speculative_vma_fault(mm, address, flags, vma, regs, true);
 }
 
 /*

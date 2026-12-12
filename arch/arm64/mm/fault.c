@@ -594,6 +594,13 @@ static int __kprobes do_page_fault(unsigned long far, unsigned int esr,
 	if (!mmap_read_trylock(mm)) {
 		if (!user_mode(regs) && !search_exception_tables(regs->pc))
 			goto no_context;
+
+		if (vma) {
+			fault = handle_contended_shmem_fault(mm, addr, mm_flags,
+							    &vma, regs);
+			if (fault != VM_FAULT_RETRY)
+				goto done;
+		}
 retry:
 		mmap_read_lock(mm);
 	} else {
