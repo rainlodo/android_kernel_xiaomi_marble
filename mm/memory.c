@@ -2812,11 +2812,8 @@ static int __init allow_file_spec_access_setup(char *str)
 }
 __setup("allow_file_spec_access", allow_file_spec_access_setup);
 
-static bool vmf_allows_speculation(struct vm_fault *vmf, bool shmem_only)
+static bool vmf_allows_speculation(struct vm_fault *vmf)
 {
-	if (shmem_only && !vma_is_shmem(vmf->vma))
-		return false;
-
 	if (vma_is_anonymous(vmf->vma)) {
 		/*
 		 * __anon_vma_prepare() requires the mmap_sem to be held
@@ -2830,7 +2827,7 @@ static bool vmf_allows_speculation(struct vm_fault *vmf, bool shmem_only)
 		return true;
 	}
 
-	if (!allow_file_spec_access && !shmem_only) {
+	if (!allow_file_spec_access) {
 		/*
 		 * Can't call vm_ops service has we don't know what they would
 		 * do with the VMA.
@@ -2882,7 +2879,7 @@ inline bool pte_map_lock_addr(struct vm_fault *vmf, unsigned long addr)
 	return true;
 }
 
-static inline bool vmf_allows_speculation(struct vm_fault *vmf, bool shmem_only)
+static inline bool vmf_allows_speculation(struct vm_fault *vmf)
 {
 	return false;
 }
@@ -4412,29 +4409,31 @@ static vm_fault_t do_fault_around(struct vm_fault *vmf)
 	return vmf->vma->vm_ops->map_pages(vmf, start_pgoff, end_pgoff);
 }
 
-static vm_fault_t do_read_fault(struct vm_fault *vmf, bool cached_only)
+static __always_inline vm_fault_t read_fault_around(struct vm_fault *vmf)
 {
 	struct vm_area_struct *vma = vmf->vma;
-	vm_fault_t ret = 0;
 	bool should_around = true;
 
 	trace_android_vh_tune_fault_around_bytes(&fault_around_bytes);
+	trace_android_vh_should_fault_around(vmf, &should_around);
+	if (vma->vm_ops->map_pages && fault_around_bytes >> PAGE_SHIFT > 1 &&
+	    should_around && likely(!userfaultfd_minor(vmf->vma)))
+		return do_fault_around(vmf);
+
+	return 0;
+}
+
+static vm_fault_t do_read_fault(struct vm_fault *vmf)
+{
+	vm_fault_t ret;
 
 	/*
-	 * Let's call ->map_pages() first and use ->fault() as fallback
-	 * if page by the offset is not ready to be mapped (cold cache or
-	 * something).
+	 * Let ->map_pages() handle cached pages before using ->fault()
+	 * for the remaining read faults.
 	 */
-	trace_android_vh_should_fault_around(vmf, &should_around);
-	if (vma->vm_ops->map_pages && fault_around_bytes >> PAGE_SHIFT > 1 && should_around) {
-		if (likely(!userfaultfd_minor(vmf->vma))) {
-			ret = do_fault_around(vmf);
-			if (ret)
-				return ret;
-		}
-	}
-	if (cached_only)
-		return VM_FAULT_RETRY;
+	ret = read_fault_around(vmf);
+	if (ret)
+		return ret;
 
 	trace_android_vh_do_read_fault(vmf, fault_around_bytes);
 
@@ -4566,7 +4565,7 @@ static vm_fault_t do_fault(struct vm_fault *vmf)
 			pte_unmap_unlock(vmf->pte, vmf->ptl);
 		}
 	} else if (!(vmf->flags & FAULT_FLAG_WRITE))
-		ret = do_read_fault(vmf, false);
+		ret = do_read_fault(vmf);
 	else if (!(vmf->vma_flags & VM_SHARED))
 		ret = do_cow_fault(vmf);
 	else
@@ -4827,7 +4826,7 @@ skip_pmd_checks:
 		if (vma_is_anonymous(vmf->vma))
 			return do_anonymous_page(vmf);
 		else if ((vmf->flags & FAULT_FLAG_SPECULATIVE) &&
-				!vmf_allows_speculation(vmf, false))
+				!vmf_allows_speculation(vmf))
 			return VM_FAULT_RETRY;
 		else
 			return do_fault(vmf);
@@ -5059,6 +5058,16 @@ static inline void mm_account_fault(struct pt_regs *regs,
  * hodling the mmap_sem.
  */
 
+static bool shmem_vma_allows_speculation(struct vm_area_struct *vma)
+{
+	const struct vm_operations_struct *ops;
+
+	if (!vma_is_shmem(vma))
+		return false;
+	ops = READ_ONCE(vma->vm_ops);
+	return ops && ops->allow_speculation && ops->allow_speculation();
+}
+
 /*
  * Tries to handle the page fault in a speculative way, without grabbing the
  * mmap_sem.
@@ -5068,17 +5077,12 @@ static inline void mm_account_fault(struct pt_regs *regs,
  * This is needed as the returned vma is kept in memory until the call to
  * can_reuse_spf_vma() is made.
  */
-static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
-				unsigned long address, unsigned int flags,
-				struct vm_area_struct *vma, bool shmem_only)
+static __always_inline vm_fault_t
+speculative_vma_fault(struct mm_struct *mm, unsigned long address,
+		      unsigned int flags, struct vm_area_struct *vma,
+		      bool shmem_only)
 {
-	struct vm_fault vmf = {
-		.address = address,
-		.pgoff = linear_page_index(vma, address),
-		.vma = vma,
-		.gfp_mask = __get_fault_gfp_mask(vma),
-		.flags = flags,
-	};
+	struct vm_fault vmf;
 #ifdef CONFIG_NUMA
 	struct mempolicy *pol;
 #endif
@@ -5089,20 +5093,33 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 	vm_fault_t ret;
 	bool uffd_missing_sigbus = false;
 
-	/* Clear flags that may lead to release the mmap_sem to retry */
-	flags &= ~(FAULT_FLAG_ALLOW_RETRY|FAULT_FLAG_KILLABLE);
-	flags |= FAULT_FLAG_SPECULATIVE;
-
 	/* rmb <-> seqlock,vma_rb_erase() */
-	seq = raw_read_seqcount(&vmf.vma->vm_sequence);
+	seq = raw_read_seqcount(&vma->vm_sequence);
 	if (seq & 1) {
-		trace_spf_vma_changed(_RET_IP_, vmf.vma, address);
+		trace_spf_vma_changed(_RET_IP_, vma, address);
 		return VM_FAULT_RETRY;
 	}
 
-	vmf.vma_flags = READ_ONCE(vmf.vma->vm_flags);
-	vmf.vma_page_prot = READ_ONCE(vmf.vma->vm_page_prot);
-	vmf.sequence = seq;
+	/* Keep the VMA reference for the locked fallback. */
+	if (!shmem_only && !allow_file_spec_access && !vma_is_anonymous(vma)) {
+		trace_spf_vma_notsup(_RET_IP_, vma, address);
+		return VM_FAULT_RETRY;
+	}
+
+	vmf = (struct vm_fault) {
+		.address = address,
+		.pgoff = linear_page_index(vma, address),
+		.vma = vma,
+		.gfp_mask = __get_fault_gfp_mask(vma),
+		.flags = flags,
+		.vma_flags = READ_ONCE(vma->vm_flags),
+		.vma_page_prot = READ_ONCE(vma->vm_page_prot),
+		.sequence = seq,
+	};
+
+	/* A speculative fault cannot drop a lock it does not hold. */
+	flags &= ~(FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE);
+	flags |= FAULT_FLAG_SPECULATIVE;
 
 	if (shmem_only && !vma_is_shmem(vma))
 		return VM_FAULT_RETRY;
@@ -5126,8 +5143,12 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 	}
 #endif
 
-	if (!vmf_allows_speculation(&vmf, shmem_only))
+	if (shmem_only) {
+		if (!shmem_vma_allows_speculation(vma))
+			return VM_FAULT_RETRY;
+	} else if (!vmf_allows_speculation(&vmf)) {
 		return VM_FAULT_RETRY;
+	}
 
 	if (vmf.vma_flags & VM_GROWSDOWN || vmf.vma_flags & VM_GROWSUP) {
 		/*
@@ -5261,14 +5282,17 @@ static vm_fault_t ___handle_speculative_fault(struct mm_struct *mm,
 		return VM_FAULT_RETRY;
 	}
 
-	if (shmem_only && !vmf_allows_speculation(&vmf, true))
+	if (shmem_only && !shmem_vma_allows_speculation(vma))
 		return VM_FAULT_RETRY;
 
 	mem_cgroup_enter_user_fault();
-	if (shmem_only)
-		ret = do_read_fault(&vmf, true);
-	else
+	if (shmem_only) {
+		ret = read_fault_around(&vmf);
+		if (!ret)
+			ret = VM_FAULT_RETRY;
+	} else {
 		ret = handle_pte_fault(&vmf);
+	}
 	mem_cgroup_exit_user_fault();
 
 	if (ret != VM_FAULT_RETRY) {
@@ -5303,6 +5327,20 @@ out_segv:
 	return VM_FAULT_SIGSEGV;
 }
 
+static noinline vm_fault_t
+___handle_speculative_fault(struct mm_struct *mm, unsigned long address,
+			    unsigned int flags, struct vm_area_struct *vma)
+{
+	return speculative_vma_fault(mm, address, flags, vma, false);
+}
+
+static noinline vm_fault_t
+handle_shmem_vma_fault(struct mm_struct *mm, unsigned long address,
+		       unsigned int flags, struct vm_area_struct *vma)
+{
+	return speculative_vma_fault(mm, address, flags, vma, true);
+}
+
 static __always_inline vm_fault_t
 handle_speculative_vma_fault(struct mm_struct *mm, unsigned long address,
 			     unsigned int flags, struct vm_area_struct **vma,
@@ -5310,7 +5348,10 @@ handle_speculative_vma_fault(struct mm_struct *mm, unsigned long address,
 {
 	vm_fault_t ret;
 
-	ret = ___handle_speculative_fault(mm, address, flags, *vma, shmem_only);
+	if (shmem_only)
+		ret = handle_shmem_vma_fault(mm, address, flags, *vma);
+	else
+		ret = ___handle_speculative_fault(mm, address, flags, *vma);
 
 	/*
 	 * If there is no need to retry, don't return the vma to the caller.
