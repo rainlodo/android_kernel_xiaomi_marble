@@ -141,7 +141,11 @@ static void page_cache_delete(struct address_space *mapping,
 	VM_BUG_ON_PAGE(nr != 1 && shadow, page);
 
 	xas_store(&xas, shadow);
-	xas_init_marks(&xas);
+	/* Skip the mark walk when the locked mapping has no tags. */
+	if (mapping_tagged(mapping, PAGECACHE_TAG_DIRTY) ||
+	    mapping_tagged(mapping, PAGECACHE_TAG_WRITEBACK) ||
+	    mapping_tagged(mapping, PAGECACHE_TAG_TOWRITE))
+		xas_init_marks(&xas);
 
 	page->mapping = NULL;
 	/* Leave page->index set: truncation lookup relies upon it */
