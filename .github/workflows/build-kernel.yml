@@ -12,6 +12,7 @@ on:
       - marble-mglru-skip-legacy-scan
       - marble-mglru-requeue-generations
       - marble-mglru-final-put-only
+      - marble-filemap-tags-on-final-put
     tags:
       - 'GlowR-*'
   workflow_dispatch:
