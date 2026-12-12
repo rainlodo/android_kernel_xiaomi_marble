@@ -5303,12 +5303,10 @@ out_segv:
 	return VM_FAULT_SIGSEGV;
 }
 
-static vm_fault_t handle_speculative_vma_fault(struct mm_struct *mm,
-					       unsigned long address,
-					       unsigned int flags,
-					       struct vm_area_struct **vma,
-					       struct pt_regs *regs,
-					       bool shmem_only)
+static __always_inline vm_fault_t
+handle_speculative_vma_fault(struct mm_struct *mm, unsigned long address,
+			     unsigned int flags, struct vm_area_struct **vma,
+			     struct pt_regs *regs, bool shmem_only)
 {
 	vm_fault_t ret;
 
